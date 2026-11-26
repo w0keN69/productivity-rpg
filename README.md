@@ -15,3 +15,5 @@ Sticky Notes, Countdown, and profile/sign-in features are intentionally postpone
 
 ## GitHub Pages
 Enable Pages from repository Settings → Pages → Deploy from branch → main / root.
+
+*To be Continued*
