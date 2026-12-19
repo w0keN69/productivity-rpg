@@ -9,6 +9,8 @@
 // loop then draws every scene canvas on the page. Re-renders replace the canvas
 // element, but each scene keeps its scroll position (kept by its name), so the
 // runner never jumps. The loop stops by itself when no scene is on screen.
+// Scenes scrolled out of view are not redrawn (IntersectionObserver), which
+// saves battery and keeps scrolling smooth on slower phones.
 //
 // The race sheet's scene ("race") takes speed from ui/runner/race.js; other
 // scenes show the runner jogging.
@@ -34,6 +36,7 @@ const reduceMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)
 
 /** Call after every render: draws still scenes now and starts the loop if needed. */
 export function mountScenes() {
+  watchVisibility();
   // Draw every scene once, also those behind an open sheet, so none shows up empty.
   for (const canvas of document.querySelectorAll('canvas[data-runner-scene]')) {
     // Redraw once the sprite sheet arrives (matters for still / reduced-motion scenes).
@@ -42,6 +45,10 @@ export function mountScenes() {
     drawCanvas(canvas, performance.now(), 0);
   }
   // Only scenes that can be seen keep moving.
+  startLoop();
+}
+
+function startLoop() {
   if (!running && sceneCanvases().length) {
     running = true;
     lastTime = performance.now();
@@ -49,9 +56,26 @@ export function mountScenes() {
   }
 }
 
+// Which scene canvases are inside the screen. A canvas not reported yet counts as visible.
+const onScreen = new WeakMap();
+let observer = null;
+function watchVisibility() {
+  if (!('IntersectionObserver' in window)) return;   // older browsers: every scene animates
+  if (!observer) {
+    observer = new IntersectionObserver(entries => {
+      for (const e of entries) onScreen.set(e.target, e.isIntersecting);
+      startLoop();   // a scene scrolled back into view
+    });
+  }
+  observer.disconnect();   // re-renders replace the canvases: watch the new ones only
+  for (const c of document.querySelectorAll('canvas[data-runner-scene]')) observer.observe(c);
+}
+
 function sceneCanvases() {
-  // Skip scenes hidden behind an open sheet (their part of the page is inert).
-  return Array.from(document.querySelectorAll('canvas[data-runner-scene]')).filter(c => !c.closest('[inert]'));
+  // Skip scenes hidden behind an open sheet (their part of the page is inert)
+  // and scenes scrolled out of view. The race always runs: its clock lives in this loop.
+  return Array.from(document.querySelectorAll('canvas[data-runner-scene]'))
+    .filter(c => !c.closest('[inert]') && (c.dataset.runnerScene === 'race' || onScreen.get(c) !== false));
 }
 
 function loop(now) {

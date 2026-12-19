@@ -1,7 +1,10 @@
 // Start-up intro: pure timing rules in ui/introTimeline.js.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {INTRO_SECONDS, INTRO_MAP, showcaseTime, bezier, prog, shouldPlayIntro} from '../ui/introTimeline.js';
+import {
+  INTRO_SECONDS, INTRO_MAP, showcaseTime, bezier, prog, shouldPlayIntro,
+  launchMode, introStep, introQuality, framesTooSlow, HOLD_LIMIT_SECONDS
+} from '../ui/introTimeline.js';
 
 test('the in-app intro is short and its timeline only moves forward', () => {
   assert.ok(INTRO_SECONDS >= 2.5 && INTRO_SECONDS <= 3.5);
@@ -42,4 +45,42 @@ test('shouldPlayIntro respects reduce motion, once per session and the off switc
   assert.equal(shouldPlayIntro({playedThisSession: true}), false);
   assert.equal(shouldPlayIntro({setting: 'off'}), false);
   assert.equal(shouldPlayIntro({setting: 'on'}), true);
+});
+
+test('launchMode: intro on a normal open, last frame only with reduce motion, plain screen when off or reloaded', () => {
+  assert.equal(launchMode(), 'play');
+  assert.equal(launchMode({reducedMotion: true}), 'still');
+  assert.equal(launchMode({setting: 'off'}), 'none');
+  assert.equal(launchMode({playedThisSession: true}), 'none');
+  assert.equal(launchMode({setting: 'off', reducedMotion: true}), 'none');
+});
+
+test('introStep plays, then holds the last frame until the app is ready', () => {
+  assert.equal(introStep({t: 1, ready: false}), 'play');
+  assert.equal(introStep({t: 1, ready: true}), 'play');          // a ready app never cuts the intro short
+  assert.equal(introStep({t: INTRO_SECONDS, ready: false}), 'hold');
+  assert.equal(introStep({t: INTRO_SECONDS + 5, ready: false}), 'hold');
+  assert.equal(introStep({t: INTRO_SECONDS, ready: true}), 'finish');
+  // tap to skip: straight to the app when ready, otherwise the last frame
+  assert.equal(introStep({t: 0.5, ready: true, skipped: true}), 'finish');
+  assert.equal(introStep({t: 0.5, ready: false, skipped: true}), 'hold');
+  assert.ok(HOLD_LIMIT_SECONDS >= 10, 'gives a slow phone plenty of time');
+});
+
+test('introQuality uses cheaper drawing on low-end phones', () => {
+  const fast = introQuality({deviceMemory: 8, cores: 8, dpr: 3});
+  assert.deepEqual(fast, {lite: false, dpr: 2, blur: true});
+  const slow = introQuality({deviceMemory: 2, cores: 8, dpr: 2.75});
+  assert.equal(slow.lite, true); assert.equal(slow.blur, false); assert.equal(slow.dpr, 1.25);
+  assert.equal(introQuality({deviceMemory: 4, cores: 4, dpr: 2}).lite, true);
+  assert.equal(introQuality({cores: 4, dpr: 2}).lite, false);   // Safari: few cores alone is not enough
+  assert.equal(introQuality({cores: 2}).lite, true);
+  assert.equal(introQuality({}).lite, false);                    // unknown (e.g. iPhone): full quality
+  assert.equal(introQuality({dpr: 0.5}).dpr, 1);
+});
+
+test('framesTooSlow needs a few frames and an average over 28 ms', () => {
+  assert.equal(framesTooSlow([50, 50]), false);
+  assert.equal(framesTooSlow(Array(6).fill(16.7)), false);
+  assert.equal(framesTooSlow(Array(10).fill(40)), true);
 });

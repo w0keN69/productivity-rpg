@@ -109,7 +109,8 @@ export async function migrateLocalContent(session,localData){
 }
 
 export async function migrateLocalState(session,localData,completed={}){
-  const copy=structuredClone?structuredClone(localData):JSON.parse(JSON.stringify(localData));
+  // typeof check: a bare `structuredClone` throws on older browsers (before Chrome 98 / iOS 15.4) that lack it.
+  const copy=typeof structuredClone==='function'?structuredClone(localData):JSON.parse(JSON.stringify(localData));
   copy.__completed=completed||{};
   return migrateLocalContent(session,copy);
 }

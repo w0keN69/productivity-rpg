@@ -555,6 +555,15 @@ window.addEventListener('unhandledrejection', event => {
 // Startup
 // ---------------------------------------------------------------------------
 
+// Tells the start-up intro (ui/intro.js) that local data is on screen, so it
+// can stop holding its last frame and fade into the app. Cloud loading carries
+// on afterwards and never delays this.
+function signalReady() {
+  if (window.__inTrackReady) return;
+  window.__inTrackReady = true;
+  try { window.dispatchEvent(new Event('intrack:ready')); } catch (e) { /* the intro also gives up waiting on its own */ }
+}
+
 async function init() {
   // Colour theme first (index.html already set it; this also syncs the browser bar colour).
   applyTheme(getTheme());
@@ -566,7 +575,6 @@ async function init() {
     store.replace(saved.data, completed);
   }
   render();
-  await persistStorage();
 
   // Runner character: load its art, then redraw so the Locker and Profile show it.
   // New players (no character yet) get the character creator first.
@@ -574,6 +582,9 @@ async function init() {
   if (!store.get().data.runner?.avatar && !ui.sheet) {
     openSheet('creator', creatorSheets.creatorData(store.get().data, true));
   }
+  signalReady();
+  // After the ready signal: some browsers keep this pending while they ask the user.
+  await persistStorage();
 
   if (isCloudConfigured()) {
     try {

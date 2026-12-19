@@ -6,23 +6,39 @@
 //      IN TRACK stream out of the flame trail, hot and stretched, then settle.
 //   3. A light pulse runs round the ring, then the overlay fades into the app.
 //
+// Launch flow (index.html + this file + ui/app.js):
+//   - index.html paints a plain dark launch screen (#launch) on the very first
+//     frame. That first paint is what makes Android hide its own splash screen
+//     (the big app icon), so the splash goes away as early as possible.
+//   - This intro then plays on top. If the app is not ready when it ends, it
+//     holds on its last frame until ui/app.js says it is ready (the
+//     'intrack:ready' event / window.__inTrackReady), then fades into the app.
+//   - Tap, click or any key skips the animation; it still waits on the last
+//     frame if the app is not ready yet.
+//   - Reduced motion: only the last frame is shown (held until ready).
+//     Turned off (localStorage 'inTrack.intro' = 'off') or a reload in the same
+//     session: just the dark launch screen until ready.
+//   - Any error removes the overlay quietly; it can never stop the app. If the
+//     app is never ready, the overlay gives up after HOLD_LIMIT_SECONDS.
+//
 // Rules:
 //   - The logo is never redrawn: the pieces in public/intro/ are pixels cut
 //     from the original icon, and the last frames show public/icons/icon-512.png.
-//   - The app loads and renders underneath; the intro never delays it.
-//   - Tap, click or any key skips. Skipped when the phone asks for reduced
-//     motion, after it played once in this session, or with
-//     localStorage 'inTrack.intro' = 'off'.
-//   - Any error removes the overlay quietly; it can never stop the app.
+//
+// Speed on low-end and older phones: the canvas uses fewer pixels and skips
+// blur filters there (introQuality), and switches to that cheaper mode by
+// itself if the first frames come out slow (framesTooSlow).
 //
 // Drawing happens on one <canvas> in a 1080x1920 design space, scaled to fit
 // the screen. render(t) draws the frame for app time t (seconds).
 
 import {
-  INTRO_SECONDS, clamp, lerp, prog, showcaseTime, bezier, shouldPlayIntro
+  INTRO_SECONDS, HOLD_LIMIT_SECONDS, clamp, lerp, prog, showcaseTime, bezier,
+  launchMode, introStep, introQuality, framesTooSlow
 } from './introTimeline.js';
 
 const PLAYED_KEY = 'inTrack.introPlayed';
+const READY_EVENT = 'intrack:ready';
 
 // ---------- Palette and easing ----------
 const P = { bg0: '#0D0505', bg1: '#2A0B06', light: '242,107,29', hot: '245,166,35', text: '#F5F0EB' };
@@ -40,6 +56,7 @@ const RC = { x: 255.75, y: 252.5 };    // ring centre inside the 512 px icon
 const TEXT_Y = CY + S / 2 + 330;
 const TRACK_Y = TEXT_Y + 22;
 const T_LOCK = 3.3;                    // showcase time the logo locks
+const ICON_X = CX - S / 2, ICON_Y = CY - S / 2;   // top-left of the icon box
 
 // Runner: Blaze, top body stage, from the app's own sprite sheet (ui/runner/sprites.js layout).
 const RUN = { src: 'public/runner/blaze.png', w: 140, h: 96, frames: 6, row: 4, ground: 91, scale: 4 };
@@ -52,29 +69,52 @@ const FONT = { family: 'Kanit', file: 'public/fonts/kanit-latin-900-italic.woff2
 const FONT_CSS = `italic 900 ${FONT.size}px "${FONT.family}", "Arial Black", sans-serif`;
 
 // ---------- State ----------
-let overlay = null, canvas = null, ctx = null, off = null, og = null;
+let overlay = null, canvas = null, ctx = null, off = null, og = null, hint = null;
 let img = {}, pieces = [], letters = null, particles = [];
-let startTime = 0, rafId = 0, finished = false;
+let startTime = 0, rafId = 0, finished = false, skipped = false, holding = false, holdTimer = 0;
+let quality = {lite: false, dpr: 1, blur: true};
+let frameTimes = [], lastFrame = 0, checkedSpeed = false;
 
-function startIntro() {
+const appReady = () => window.__inTrackReady === true;
+
+// ---------- Plain launch screen (index.html #launch) ----------
+function removeLaunch() {
+  const el = document.getElementById('launch');
+  if (el && el.parentNode) el.parentNode.removeChild(el);
+}
+// Without an intro, the launch screen stays until the app is ready (or the hold limit).
+function launchUntilReady() {
+  if (appReady()) { removeLaunch(); return; }
+  window.addEventListener(READY_EVENT, removeLaunch, {once: true});
+  setTimeout(removeLaunch, HOLD_LIMIT_SECONDS * 1000);
+}
+
+function startIntro(mode) {
   // Overlay goes up straight away so the app never flashes before the intro.
   overlay = document.createElement('div');
   overlay.className = 'intro';
   overlay.setAttribute('aria-hidden', 'true');
   canvas = document.createElement('canvas');
-  const hint = document.createElement('span');
+  hint = document.createElement('span');
   hint.className = 'intro-skip';
   hint.textContent = 'Tap to skip';
+  if (mode === 'still') hint.hidden = true;
   overlay.append(canvas, hint);
   document.body.appendChild(overlay);
   ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('no canvas');
+  // Scratch canvas the size of the icon box, for the light sweep and ring pulse.
   off = document.createElement('canvas');
-  off.width = W; off.height = H;
+  off.width = S; off.height = S;
   og = off.getContext('2d');
 
-  overlay.addEventListener('pointerdown', finish);
-  window.addEventListener('keydown', finish, {once: true});
-  window.addEventListener('resize', sizeCanvas);
+  const nav = window.navigator || {};
+  quality = introQuality({deviceMemory: nav.deviceMemory, cores: nav.hardwareConcurrency, dpr: window.devicePixelRatio});
+
+  overlay.addEventListener('pointerdown', skip);
+  window.addEventListener('keydown', skip);
+  window.addEventListener('resize', onResize);
+  window.addEventListener(READY_EVENT, onReady);
   sizeCanvas();
 
   // Wait for the pictures and the font, but never more than 900 ms.
@@ -89,15 +129,17 @@ function startIntro() {
     .then(() => {
       if (finished) return;
       buildPieces(); buildParticles();
+      if (mode === 'still') { enterHold(); return; }
       startTime = performance.now();
       rafId = requestAnimationFrame(tick);
     })
-    .catch(() => finish());
+    .catch(() => giveUp());
 }
 
 function loadImage(name, src) {
   return new Promise((resolve, reject) => {
     const i = new Image();
+    i.decoding = 'async';
     i.onload = () => resolve(i);
     i.onerror = () => reject(new Error('intro image failed: ' + src));
     i.src = src;
@@ -105,39 +147,100 @@ function loadImage(name, src) {
   });
 }
 
-// Canvas fills the screen at device resolution; the design space is scaled to fit inside it.
+// Canvas fills the screen at device resolution (capped by quality.dpr); the
+// design space is scaled to fit inside it.
 let view = {scale: 1, x: 0, y: 0, dpr: 1};
 function sizeCanvas() {
   if (!canvas) return;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = quality.dpr;
   const vw = window.innerWidth, vh = window.innerHeight;
   canvas.width = Math.round(vw * dpr); canvas.height = Math.round(vh * dpr);
   const scale = Math.min(vw / W, vh / H);
   view = {scale, dpr, x: (vw - W * scale) / 2, y: (vh - H * scale) / 2};
 }
-
-function tick(now) {
-  if (finished) return;
-  const t = (now - startTime) / 1000;
-  try {
-    render(Math.min(t, INTRO_SECONDS));
-  } catch (e) {
-    finish(); return;
-  }
-  if (t >= INTRO_SECONDS) finish();
-  else rafId = requestAnimationFrame(tick);
+function onResize() {
+  sizeCanvas();
+  if (holding) drawHeldFrame();   // resizing clears the canvas
 }
 
-// Fade the overlay out and remove it (also used for skip and for errors).
+function tick(now) {
+  if (finished || holding) return;
+  // Watch the first frames: a slow phone switches to the cheaper drawing mode.
+  if (!checkedSpeed) {
+    if (lastFrame) frameTimes.push(now - lastFrame);
+    lastFrame = now;
+    if (frameTimes.length >= 6) {
+      checkedSpeed = true;
+      if (!quality.lite && framesTooSlow(frameTimes)) {
+        quality = {lite: true, dpr: 1, blur: false};
+        sizeCanvas();
+      }
+    }
+  }
+  const t = (now - startTime) / 1000;
+  const step = introStep({t, ready: appReady(), skipped});
+  if (step === 'finish') { finish(); return; }
+  if (step === 'hold') { enterHold(); return; }
+  try {
+    render(t);
+  } catch (e) {
+    giveUp(); return;
+  }
+  if (t > 0) removeLaunch();   // the intro is on screen now; the plain launch screen can go
+  rafId = requestAnimationFrame(tick);
+}
+
+// Tap / key: skip the animation. Shows the app if it is ready, otherwise the last frame.
+function skip() {
+  if (finished) return;
+  skipped = true;
+  if (appReady()) finish(); else enterHold();
+}
+
+// Stop animating and show the last frame until the app is ready.
+function enterHold() {
+  if (finished) return;
+  if (appReady()) { finish(); return; }
+  holding = true;
+  cancelAnimationFrame(rafId);
+  if (hint) hint.hidden = true;
+  drawHeldFrame();
+  removeLaunch();
+  clearTimeout(holdTimer);
+  holdTimer = setTimeout(finish, HOLD_LIMIT_SECONDS * 1000);   // never wait forever
+}
+function drawHeldFrame() {
+  try { render(INTRO_SECONDS); } catch (e) { giveUp(); }
+}
+function onReady() {
+  if (holding) finish();
+}
+
+// Something went wrong with the intro: drop it and fall back to the plain launch screen.
+function giveUp() {
+  if (finished) return;
+  finished = true;
+  cleanUp();
+  removeOverlay();
+  launchUntilReady();
+}
+
+// Fade the overlay out and remove it.
 function finish() {
   if (finished) return;
   finished = true;
-  cancelAnimationFrame(rafId);
-  window.removeEventListener('resize', sizeCanvas);
-  window.removeEventListener('keydown', finish);
+  cleanUp();
+  removeLaunch();
   if (!overlay) return;
   overlay.classList.add('intro-out');
   setTimeout(removeOverlay, 400);
+}
+function cleanUp() {
+  cancelAnimationFrame(rafId);
+  clearTimeout(holdTimer);
+  window.removeEventListener('resize', onResize);
+  window.removeEventListener('keydown', skip);
+  window.removeEventListener(READY_EVENT, onReady);
 }
 function removeOverlay() {
   if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
@@ -187,7 +290,7 @@ function pieceState(p, t) {
 function drawPiece(p, st, alpha, blurPx) {
   ctx.save();
   ctx.globalAlpha = alpha * st.a;
-  if (blurPx > 0.3) ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
+  if (quality.blur && blurPx > 0.3) ctx.filter = `blur(${blurPx.toFixed(1)}px)`;
   ctx.translate(CX + st.x, CY + st.y);
   ctx.scale(st.s, st.s);
   const ox = (RC.x - 256) * K, oy = (RC.y - 256) * K;   // rotate around the ring centre
@@ -247,7 +350,7 @@ function drawLogo(t, speed) {
   ctx.translate(CX, CY); ctx.scale(punch, punch); ctx.translate(-CX, -CY);
   if (tileK > 0 && lockK < 1) {
     ctx.save(); ctx.globalAlpha = tileK * (1 - lockK) * 0.95;
-    if (optBlur > 0.3) ctx.filter = `blur(${optBlur.toFixed(1)}px)`;
+    if (quality.blur && optBlur > 0.3) ctx.filter = `blur(${optBlur.toFixed(1)}px)`;
     ctx.drawImage(img.tile, CX - S / 2, CY - S / 2, S, S); ctx.restore();
   }
   // glowing outline traced round the tile
@@ -267,20 +370,21 @@ function drawLogo(t, speed) {
     for (const p of pieces) {
       if (t < p.t0) continue;
       ctx.save(); ctx.globalCompositeOperation = 'lighter';
-      for (let i = 0; i < 14; i++) {
+      const trail = quality.lite ? 6 : 14;          // fewer trail segments on slow phones
+      for (let i = 0; i < trail; i++) {
         const ta = t - i * 0.03 * speed, tb = t - (i + 1) * 0.03 * speed;
         if (tb < p.t0) break;
         const a = pieceState(p, ta), b = pieceState(p, tb);
         if (Math.hypot(a.x - b.x, a.y - b.y) < 0.5) continue;
-        ctx.strokeStyle = `rgba(${P.light},${(0.35 * (1 - i / 14) * (1 - lockK)).toFixed(3)})`;
-        ctx.lineWidth = 3 * (1 - i / 14) + 0.5;
+        ctx.strokeStyle = `rgba(${P.light},${(0.35 * (1 - i / trail) * (1 - lockK)).toFixed(3)})`;
+        ctx.lineWidth = 3 * (1 - i / trail) + 0.5;
         ctx.beginPath(); ctx.moveTo(CX + a.x, CY + a.y); ctx.lineTo(CX + b.x, CY + b.y); ctx.stroke();
       }
       ctx.restore();
       const st = pieceState(p, t);
       const prev = pieceState(p, t - 0.03 * speed);
       const vel = Math.hypot(st.x - prev.x, st.y - prev.y) + Math.abs(st.r - prev.r) * 3;
-      const ghosts = Math.min(5, Math.floor(vel / 8));
+      const ghosts = Math.min(quality.lite ? 2 : 5, Math.floor(vel / 8));
       for (let g = ghosts; g >= 1; g--) {
         drawPiece(p, pieceState(p, t - g * 0.012 * speed), 0.18 * (1 - g / (ghosts + 1)) * (1 - lockK), 0);
       }
@@ -290,7 +394,7 @@ function drawLogo(t, speed) {
   // the untouched original icon
   if (lockK > 0) {
     ctx.save(); ctx.globalAlpha = lockK;
-    if (optBlur > 0.3) ctx.filter = `blur(${optBlur.toFixed(1)}px)`;
+    if (quality.blur && optBlur > 0.3) ctx.filter = `blur(${optBlur.toFixed(1)}px)`;
     ctx.drawImage(img.icon, CX - S / 2, CY - S / 2, S, S); ctx.restore();
   }
   ctx.restore();
@@ -313,15 +417,18 @@ function drawLogo(t, speed) {
     const g = og.createLinearGradient(x - 80, CY - 80, x + 80, CY + 80);
     g.addColorStop(0, `rgba(${P.hot},0)`); g.addColorStop(0.5, `rgba(${P.hot},0.16)`); g.addColorStop(1, `rgba(${P.hot},0)`);
     og.fillStyle = g; og.fillRect(0, 0, W, H);
-    ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.drawImage(off, 0, 0); ctx.restore();
+    ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.drawImage(off, ICON_X, ICON_Y); ctx.restore();
   }
 }
 
+// The scratch canvas only covers the icon box; it keeps design-space
+// coordinates by shifting its origin to the box's top-left corner.
 function resetOff() {
   og.setTransform(1, 0, 0, 1, 0, 0);
   og.globalCompositeOperation = 'source-over';
   og.globalAlpha = 1;
-  og.clearRect(0, 0, W, H);
+  og.clearRect(0, 0, S, S);
+  og.setTransform(1, 0, 0, 1, -ICON_X, -ICON_Y);
 }
 
 // ---------- Track line, runner, wordmark ----------
@@ -386,10 +493,11 @@ function layoutWord() {
 function drawWord(t) {
   if (!letters) layoutWord();
   if (t < letters[0].t - 0.01) return;
-  resetOff();
-  og.font = FONT_CSS; og.textAlign = 'left'; og.textBaseline = 'alphabetic';
+  // Drawn straight onto the main canvas (no full-screen scratch copy: cheaper on slow phones).
+  ctx.save();
+  ctx.font = FONT_CSS; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
   const y = TRACK_Y - 98;                     // letters sit at the height of the flame trail
-  const fill = og.createLinearGradient(0, -FONT.size * 0.72, 0, FONT.size * 0.02);
+  const fill = ctx.createLinearGradient(0, -FONT.size * 0.72, 0, FONT.size * 0.02);
   fill.addColorStop(0, '#F5A623'); fill.addColorStop(0.55, '#F26B1D');
   fill.addColorStop(0.56, '#E8380D'); fill.addColorStop(1, '#A3150B');   // 80s split gradient
   const glows = [];
@@ -399,16 +507,16 @@ function drawWord(t) {
     const k = premium(clamp(age / 0.5));      // 0 = just left the trail, 1 = settled
     const stretch = lerp(1.7, 1, k);
     const drift = lerp(46, 0, k);
-    og.save();
-    og.globalAlpha = clamp(age / 0.06);
-    og.translate(L.x + drift + L.w, y);       // anchored on the runner's side
-    og.scale(stretch, 1); og.translate(-L.w, 0);
-    og.fillStyle = '#3A0D07'; og.fillText(L.ch, 5, 5);   // drop shadow
-    og.fillStyle = fill; og.fillText(L.ch, 0, 0);
-    og.restore();
+    ctx.save();
+    ctx.globalAlpha = clamp(age / 0.06);
+    ctx.translate(L.x + drift + L.w, y);       // anchored on the runner's side
+    ctx.scale(stretch, 1); ctx.translate(-L.w, 0);
+    ctx.fillStyle = '#3A0D07'; ctx.fillText(L.ch, 5, 5);   // drop shadow
+    ctx.fillStyle = fill; ctx.fillText(L.ch, 0, 0);
+    ctx.restore();
     if (k < 1) glows.push({x: L.x + drift + L.w / 2, heat: 1 - k});
   }
-  ctx.drawImage(off, 0, 0);
+  ctx.restore();
   ctx.save(); ctx.globalCompositeOperation = 'lighter';   // letters glow hot, then cool
   const gy = y - FONT.size * 0.35;
   for (const gl of glows) {
@@ -431,28 +539,34 @@ function drawRingPulse(e) {
   const g = og.createRadialGradient(rx, ry, 0, rx, ry, 90);
   g.addColorStop(0, `rgba(255,244,225,${0.85 * fade})`); g.addColorStop(1, 'rgba(255,255,255,0)');
   og.fillStyle = g; og.fillRect(0, 0, W, H);
-  ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.drawImage(off, 0, 0);
+  ctx.save(); ctx.globalCompositeOperation = 'lighter'; ctx.drawImage(off, ICON_X, ICON_Y);
   const h = ctx.createRadialGradient(rx, ry, 0, rx, ry, 120);
   h.addColorStop(0, `rgba(${P.light},${0.28 * fade})`); h.addColorStop(1, 'rgba(0,0,0,0)');
   ctx.fillStyle = h; ctx.fillRect(rx - 130, ry - 130, 260, 260);
   ctx.restore();
 }
 
-// ---------- Should it play? ----------
+// ---------- What to show on this app open ----------
 // (At the end of the file so every constant above is defined before it starts.)
 function readFlag(getStorage, key) {
   try { return getStorage().getItem(key); } catch (e) { return null; }   // storage can be blocked
 }
 try {
   const reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
-  if (shouldPlayIntro({
+  const mode = launchMode({
     reducedMotion,
     playedThisSession: readFlag(() => sessionStorage, PLAYED_KEY) === '1',
     setting: readFlag(() => localStorage, 'inTrack.intro')
-  })) {
+  });
+  if (mode === 'none') {
+    launchUntilReady();
+  } else {
     try { sessionStorage.setItem(PLAYED_KEY, '1'); } catch (e) { /* private mode: play anyway */ }
-    startIntro();
+    startIntro(mode);
   }
 } catch (e) {
-  removeOverlay();   // never let the intro stop the app
+  // Never let the intro stop the app.
+  finished = true;
+  removeOverlay();
+  launchUntilReady();
 }

@@ -59,8 +59,58 @@ export function bezier(p1x, p1y, p2x, p2y) {
  * localStorage 'inTrack.intro' = 'off'.
  */
 export function shouldPlayIntro({reducedMotion = false, playedThisSession = false, setting = null} = {}) {
-  if (reducedMotion) return false;
-  if (playedThisSession) return false;
-  if (setting === 'off') return false;
-  return true;
+  return launchMode({reducedMotion, playedThisSession, setting}) === 'play';
+}
+
+/**
+ * What the start-up screen shows on this app open:
+ *   'play'  the animated intro, then it holds its last frame until the app is ready
+ *   'still' only the intro's last frame (reduced motion), held until the app is ready
+ *   'none'  the plain dark launch screen until the app is ready (intro turned
+ *           off, or a reload in the same session)
+ */
+export function launchMode({reducedMotion = false, playedThisSession = false, setting = null} = {}) {
+  if (setting === 'off' || playedThisSession) return 'none';
+  if (reducedMotion) return 'still';
+  return 'play';
+}
+
+/** Longest the intro waits on its last frame for the app before it gives up and shows what is underneath. */
+export const HOLD_LIMIT_SECONDS = 20;
+
+/**
+ * Next step for the intro at app time t (seconds since it started).
+ *   'play'   keep animating
+ *   'hold'   animation is over (or skipped) but the app is not ready: stay on the last frame
+ *   'finish' fade out and show the app
+ */
+export function introStep({t = 0, ready = false, skipped = false} = {}) {
+  if (!skipped && t < INTRO_SECONDS) return 'play';
+  return ready ? 'finish' : 'hold';
+}
+
+/**
+ * Drawing quality for this device. Cheaper settings keep the intro smooth on
+ * low-end and older phones: fewer canvas pixels and no blur filters.
+ * deviceMemory (GB) and cores come from navigator; either can be unknown.
+ */
+export function introQuality({deviceMemory, cores, dpr = 1} = {}) {
+  // deviceMemory is only reported by Chrome-based browsers. Where it is missing
+  // (Safari, Firefox) only a 1-2 core device counts as low-end, since iPhones can
+  // report few cores while being fast. Same rule as the script in index.html.
+  const lowEnd = deviceMemory
+    ? deviceMemory <= 3 || (cores != null && cores <= 4)
+    : cores != null && cores <= 2;
+  return {
+    lite: lowEnd,
+    dpr: Math.max(1, Math.min(dpr || 1, lowEnd ? 1.25 : 2)),
+    blur: !lowEnd
+  };
+}
+
+/** True when the frames measured so far are too slow (average over 28 ms, i.e. well under 40 fps). */
+export function framesTooSlow(frameMs = []) {
+  if (frameMs.length < 6) return false;
+  const avg = frameMs.reduce((a, b) => a + b, 0) / frameMs.length;
+  return avg > 28;
 }
